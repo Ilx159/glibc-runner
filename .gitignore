@@ -1,0 +1,8 @@
+# artefatos gerados
+glibc-run-*.tar.gz
+*.log
+hs_err_pid*.log
+
+# gerado em runtime pelo modo namespace (passwd com o home do usuário)
+glibc/etc/passwd
+glibc/etc/passwd.tmp.*

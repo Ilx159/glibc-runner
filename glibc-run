@@ -1,0 +1,330 @@
+#!/bin/sh
+# ---------------------------------------------------------------------------
+# glibc-run — executa programas dinâmicos compilados contra a glibc
+#             no Alpine Linux (musl), usando as bibliotecas da pasta ./glibc
+#
+# Estratégia (modo "ns", padrão):
+#   O kernel exige que o interpretador do programa (PT_INTERP =
+#   /lib64/ld-linux-x86-64.so.2) exista. Em vez de chamar o loader do glibc
+#   manualmente (o que faz /proc/self/exe apontar para o ld-linux e quebra
+#   programas como os launchers do jpackage), este script cria um namespace
+#   de usuário+montagem (rootless) e faz bind-mount do loader do glibc sobre
+#   /lib64/ld-linux-x86-64.so.2 DENTRO do namespace. Assim o kernel executa
+#   o programa normalmente: /proc/self/exe fica correto, subprocessos
+#   herdam o namespace e tudo enxerga só o glibc desta árvore.
+#
+#   Sem suporte a user namespaces, cai para o modo "manual" (loader
+#   invocado explicitamente com --library-path).
+#
+# Uso: glibc-run [opções] <programa> [argumentos...]
+# ---------------------------------------------------------------------------
+set -eu
+
+VERSAO="1.0"
+SELF=${0##*/}
+
+usage() {
+	cat <<EOF
+$SELF $VERSAO — roda binários glibc no Alpine Linux (musl)
+
+Uso:
+  $SELF <programa> [argumentos...]
+      executa <programa> com o loader e as bibliotecas glibc desta árvore
+
+  $SELF --list <programa>
+      lista as bibliotecas que <programa> precisa e de onde são carregadas
+
+  $SELF --check <programa>
+      audita as dependências: avisa se alguma biblioteca não foi encontrada
+      ou se alguma resolveu para libs musl do sistema (mistura perigosa
+      de duas libcs — é preciso instalar o .deb correspondente em glibc/)
+
+  $SELF --help | --version
+
+Variáveis de ambiente:
+  GLIBC_DIR        árvore com as libs do glibc (padrão: pasta "glibc" ao
+                   lado deste script)
+  GLIBC_RUN_MODE   auto | ns | manual  (padrão: auto)
+                   ns      = namespace com bind-mount do loader (recomendado)
+                   manual  = loader invocado diretamente com --library-path
+                   auto    = ns quando disponível, senão manual
+  LD_LIBRARY_PATH  caminhos extras, procurados depois dos do glibc
+
+Exemplos:
+  $SELF /opt/app/bin/meu-app --flag arquivo
+  $SELF --list ./meu-app
+  $SELF --check ./meu-app
+
+Para acrescentar mais bibliotecas .deb do Debian (ex.: X11, áudio, zlib):
+  dpkg-deb -x pacote.deb glibc/
+  (além de glibc/lib, o script também busca em glibc/usr/lib/x86_64-linux-gnu)
+EOF
+}
+
+# ---- opções próprias do script ------------------------------------------
+LIST=0
+CHECK=0
+case ${1:-} in
+	-h|--help)	usage; exit 0 ;;
+	--version)	printf '%s %s\n' "$SELF" "$VERSAO"; exit 0 ;;
+	--list)		LIST=1; shift ;;
+	--check)	LIST=1; CHECK=1; shift ;;
+	'')		usage >&2; exit 2 ;;
+esac
+
+# ---- onde este script está (funciona também chamado via PATH) ------------
+case $0 in
+	*/*) SELF_PATH=$0 ;;
+	*)   SELF_PATH=$(command -v "$0" 2>/dev/null || printf '%s' "$0") ;;
+esac
+SCRIPT_DIR=$(CDPATH= cd "$(dirname "$SELF_PATH")" && pwd)
+
+# ---- localiza a árvore glibc --------------------------------------------
+# Ordem de procura (a variável GLIBC_DIR, se definida, tem prioridade e
+# falha imediatamente se não existir):
+#   1. glibc/ ao lado deste script            (repositório / desenvolvimento)
+#   2. <prefix>/lib/glibc-run/glibc           (instalado: bin/../lib/…)
+#   3. <prefix>/share/glibc-run/glibc         (variante XDG data)
+#   4. /usr/local/lib/glibc-run/glibc         (instalação global)
+#   5. /usr/lib/glibc-run/glibc               (pacote do sistema)
+if [ -n "${GLIBC_DIR:-}" ]; then
+	[ -d "$GLIBC_DIR" ] || {
+		echo "$SELF: GLIBC_DIR definido mas não existe: $GLIBC_DIR" >&2
+		exit 1
+	}
+else
+	PROBED=
+	FOUND=
+	for c in \
+		"$SCRIPT_DIR/glibc" \
+		"$SCRIPT_DIR/../lib/glibc-run/glibc" \
+		"$SCRIPT_DIR/../share/glibc-run/glibc" \
+		/usr/local/lib/glibc-run/glibc \
+		/usr/lib/glibc-run/glibc
+	do
+		[ -d "$c" ] || continue
+		PROBED=${PROBED:+$PROBED', '}$c
+		# considera encontrado só se houver loader dentro (evita pegar
+		# um diretório glibc vazio/errado)
+		if [ -e "$c/lib/ld-linux-x86-64.so.2" ] \
+		|| [ -e "$c/lib64/ld-linux-x86-64.so.2" ]; then
+			FOUND=$c
+			break
+		fi
+	done
+	if [ -z "$FOUND" ]; then
+		echo "$SELF: árvore glibc não encontrada (procurada em: ${PROBED:-nenhum lugar})" >&2
+		echo "$SELF: defina GLIBC_DIR=/caminho/para/glibc ou reinstale com ./install.sh" >&2
+		exit 1
+	fi
+	GLIBC_DIR=$FOUND
+fi
+GLIBC_DIR=$(CDPATH= cd "$GLIBC_DIR" && pwd)
+
+# ---- localiza o loader dinâmico do glibc --------------------------------
+LOADER=
+for c in \
+	"$GLIBC_DIR/lib/ld-linux-x86-64.so.2" \
+	"$GLIBC_DIR/lib64/ld-linux-x86-64.so.2" \
+	"$GLIBC_DIR/usr/lib64/ld-linux-x86-64.so.2" \
+	"$GLIBC_DIR/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
+do
+	if [ -e "$c" ]; then LOADER=$c; break; fi
+done
+[ -n "$LOADER" ] || {
+	echo "$SELF: ld-linux-x86-64.so.2 não encontrado dentro de $GLIBC_DIR" >&2
+	exit 1
+}
+
+# ---- monta o caminho de bibliotecas -------------------------------------
+LIB_PATH=
+for d in \
+	"$GLIBC_DIR/lib" \
+	"$GLIBC_DIR/lib64" \
+	"$GLIBC_DIR/usr/lib/x86_64-linux-gnu" \
+	"$GLIBC_DIR/usr/lib/x86_64-linux-gnu/pulseaudio" \
+	"$GLIBC_DIR/usr/lib64" \
+	"$GLIBC_DIR/usr/lib"
+do
+	if [ -d "$d" ]; then
+		LIB_PATH=${LIB_PATH:+$LIB_PATH:}$d
+	fi
+done
+[ -n "$LIB_PATH" ] || {
+	echo "$SELF: nenhum diretório de bibliotecas encontrado em $GLIBC_DIR" >&2
+	exit 1
+}
+
+# o --library-path substitui a variável LD_LIBRARY_PATH, então incluímos
+# nele também os caminhos extras que o usuário já tivesse
+if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+	LIB_PATH=$LIB_PATH:$LD_LIBRARY_PATH
+fi
+
+# módulos gconv (iconv) do glibc, se existirem
+GCONV_PATH_VAL=
+for g in "$GLIBC_DIR/lib/gconv" "$GLIBC_DIR/usr/lib/x86_64-linux-gnu/gconv"; do
+	if [ -d "$g" ]; then
+		GCONV_PATH_VAL=${GCONV_PATH_VAL:+$GCONV_PATH_VAL:}$g
+	fi
+done
+
+# ATENÇÃO: LD_LIBRARY_PATH/GCONV_PATH só são exportados na seção de
+# execução dos binários glibc. Exportá-los antes quebraria as ferramentas
+# musl do sistema que este script usa internamente (ex.: readelf, que
+# linka libz.so.1 — o mesmo soname do glibc — e carregaria a versão
+# errada da árvore glibc).
+
+# ---- resolve o programa -------------------------------------------------
+PROG=$1
+shift
+
+case $PROG in
+	*/*) ;;
+	*)
+		found=$(command -v "$PROG" 2>/dev/null || true)
+		if [ -n "$found" ]; then PROG=$found; fi
+		;;
+esac
+
+if [ ! -e "$PROG" ]; then
+	echo "$SELF: programa não encontrado: $PROG" >&2
+	exit 127
+fi
+if [ -d "$PROG" ]; then
+	echo "$SELF: não é um arquivo executável: $PROG" >&2
+	exit 126
+fi
+
+# ---- classifica o programa (ELF? qual interpretador?) --------------------
+#   USE_LOADER=1 -> dinâmico glibc: roda com o loader desta árvore
+#   USE_LOADER=0 -> script, estático, biblioteca .so, ou binário musl:
+#                   execução direta (o kernel/língua nativa resolve)
+USE_LOADER=0
+IS_ELF=0
+INTERP=
+if command -v readelf >/dev/null 2>&1; then
+	PHDRS=$(readelf -lW "$PROG" 2>/dev/null || true)
+	if [ -n "$PHDRS" ]; then
+		IS_ELF=1
+		INTERP=$(printf '%s\n' "$PHDRS" | sed -n 's/.*\[Requesting program interpreter: \(.*\)\].*/\1/p')
+		case $INTERP in
+			'')		USE_LOADER=0 ;;	# estático ou biblioteca .so
+			*ld-musl*)	USE_LOADER=0 ;;	# binário musl: roda nativo
+			"$GLIBC_DIR"/*)	USE_LOADER=0 ;;	# já aponta p/ nosso loader
+			*)		USE_LOADER=1 ;;	# dinâmico glibc
+		esac
+	fi
+else
+	# sem readelf: o --verify do próprio loader distingue dinâmico (0) de
+	# estático/script (!=0); musl é detectado procurando a string ld-musl
+	if "$LOADER" --verify "$PROG" >/dev/null 2>&1; then
+		IS_ELF=1
+		if grep -qa 'ld-musl' "$PROG" 2>/dev/null; then
+			USE_LOADER=0
+		else
+			USE_LOADER=1
+		fi
+	fi
+fi
+
+# ---- modo --list / --check ----------------------------------------------
+if [ "$LIST" -eq 1 ]; then
+	if command -v readelf >/dev/null 2>&1 && [ "$IS_ELF" -eq 0 ]; then
+		echo "$SELF: não é um arquivo ELF: $PROG" >&2
+		exit 1
+	fi
+	# contexto local do alvo: o diretório do próprio arquivo e seus
+	# subdiretórios de 1 nível (ex.: runtime/lib/server/libjvm.so, que o
+	# --check avulsso não enxergaria — na execução real o JVM já carregou
+	# o libjvm antes de dlopen o libawt_xawt). Só vale para a listagem.
+	LIST_PATH=$LIB_PATH
+	PROG_DIR=$(CDPATH= cd "$(dirname "$PROG")" && pwd 2>/dev/null || dirname "$PROG")
+	for d in "$PROG_DIR" "$PROG_DIR"/*/; do
+		[ -d "$d" ] || continue
+		LIST_PATH=${d%/}:$LIST_PATH
+	done
+	out=$("$LOADER" --library-path "$LIST_PATH" --inhibit-cache --list "$PROG" 2>&1) || {
+		printf '%s\n' "$out" >&2
+		exit 1
+	}
+	printf '%s\n' "$out"
+	[ "$CHECK" -eq 0 ] || {
+		rc=0
+		if printf '%s\n' "$out" | grep -q 'not found'; then
+			echo >&2
+			echo "$SELF: ✗ bibliotecas NÃO encontradas — baixe o .deb do Debian" >&2
+			echo "$SELF:   correspondente e extraia em glibc/ (dpkg-deb -x ...)" >&2
+			rc=1
+		fi
+		danger=$(printf '%s\n' "$out" | grep -E '=> /(lib|usr/lib)/' || true)
+		if [ -n "$danger" ]; then
+			echo >&2
+			echo "$SELF: ⚠ resolvidas em libs musl do sistema (mistura de duas libcs):" >&2
+			printf '%s\n' "$danger" >&2
+			echo "$SELF:   instale os .deb do Debian dessas libs em glibc/" >&2
+			rc=1
+		fi
+		exit $rc
+	}
+	exit 0
+fi
+
+# ---- execução ------------------------------------------------------------
+if [ "$USE_LOADER" -eq 0 ]; then
+	# estático, script ou musl: roda direto, sem loader, com o ambiente
+	# do usuário intacto (sem o LD_LIBRARY_PATH da árvore glibc)
+	exec "$PROG" "$@"
+fi
+
+# a partir daqui o programa glibc (ou o loader) recebe o ambiente ajustado
+LD_LIBRARY_PATH=$LIB_PATH
+export LD_LIBRARY_PATH
+if [ -n "$GCONV_PATH_VAL" ]; then
+	GCONV_PATH=$GCONV_PATH_VAL
+	export GCONV_PATH
+fi
+
+MODE=${GLIBC_RUN_MODE:-auto}
+if [ "$MODE" = auto ]; then
+	MODE=manual
+	if [ -e /lib64/ld-linux-x86-64.so.2 ] \
+	&& command -v unshare >/dev/null 2>&1 \
+	&& unshare -Urm --propagation private true 2>/dev/null; then
+		MODE=ns
+	fi
+fi
+
+if [ "$MODE" = ns ]; then
+	# Dentro do namespace somos uid 0 (necessário para montar); o passwd
+	# falso mantém o home real do usuário para os programas que consultam
+	# getpwuid (logs, prefs, locks — ex.: launchers do jpackage).
+	PASSWD_FILE=
+	if [ -n "${HOME:-}" ]; then
+		mkdir -p "$GLIBC_DIR/etc"
+		if awk -F: -v h="$HOME" 'BEGIN{OFS=":"} $1=="root"{$6=h} {print}' \
+			/etc/passwd > "$GLIBC_DIR/etc/passwd.tmp.$$" 2>/dev/null; then
+			mv -f "$GLIBC_DIR/etc/passwd.tmp.$$" "$GLIBC_DIR/etc/passwd"
+			PASSWD_FILE=$GLIBC_DIR/etc/passwd
+		else
+			rm -f "$GLIBC_DIR/etc/passwd.tmp.$$"
+		fi
+	fi
+
+	exec unshare -Urm --propagation private sh -c '
+		loader=$1; target=$2; passwd=$3; shift 3
+		if mount --bind "$loader" "$target" 2>/dev/null; then
+			if [ -n "$passwd" ]; then
+				mount --bind "$passwd" /etc/passwd 2>/dev/null || true
+			fi
+			exec "$@"
+		fi
+		# bind indisponível: loader manual mesmo dentro do namespace
+		exec "$loader" --library-path "$LD_LIBRARY_PATH" --inhibit-cache "$@"
+	' glibc-run "$LOADER" /lib64/ld-linux-x86-64.so.2 "$PASSWD_FILE" "$PROG" "$@"
+fi
+
+# modo manual: loader invocado diretamente (atenção: /proc/self/exe do
+# programa passa a ser o ld-linux — launchers do jpackage e similares
+# podem falhar; use GLIBC_RUN_MODE=ns nesses casos)
+exec "$LOADER" --library-path "$LIB_PATH" --inhibit-cache "$PROG" "$@"
