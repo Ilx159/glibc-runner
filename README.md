@@ -47,11 +47,33 @@ glibc-run /opt/app/bin/ferramenta-debian
 
 Variáveis de ambiente:
 
-| Variável         | Efeito                                            |
-|------------------|---------------------------------------------------|
-| `GLIBC_DIR`      | aponta para outra árvore glibc (senão, procura automaticamente) |
-| `GLIBC_RUN_MODE` | `auto` (padrão) \| `ns` \| `manual`               |
-| `LD_LIBRARY_PATH`| caminhos extras, procurados após os da árvore     |
+| Variável            | Efeito                                             |
+|---------------------|----------------------------------------------------|
+| `GLIBC_DIR`         | aponta para outra árvore glibc (senão, procura automaticamente) |
+| `GLIBC_RUN_MODE`    | `auto` (padrão) \| `ns` \| `manual`                |
+| `GLIBC_DEBIAN_SUITE`| suíte do índice usado por `--fetch` (padrão: `trixie`) |
+| `LD_LIBRARY_PATH`   | caminhos extras, procurados após os da árvore      |
+
+## Instalar mais software na árvore
+
+```sh
+glibc-run --fetch jq nano        # baixa os pacotes + fecho de dependências
+glibc-run --fetch curl           # e extrai tudo em glibc/
+glibc-run glibc/usr/bin/jq ...   # os binários também ficam utilizáveis
+```
+
+O `--fetch` consulta o índice oficial do Debian (cacheado por 7 dias em
+`~/.cache/glibc-run/`), resolve o fecho completo de `Depends` (incluindo
+pacotes virtuais via `Provides`), baixa os `.deb` e extrai em `glibc/`.
+O que já está é pulado — rodar de novo é no-op. Cada extração é registrada
+no manifesto `glibc/.packages`.
+
+Sempre dá pra fazer o caminho manual também:
+
+```sh
+dpkg-deb -x pacote.deb glibc/
+glibc-run --check ./novo-app    # confira que nada caiu em lib musl
+```
 
 ## Como funciona
 
@@ -76,28 +98,33 @@ Variáveis de ambiente:
 glibc-run/
 ├── glibc-run            o comando (sh portável)
 ├── glibc/               árvore glibc (Debian 13) — veja glibc/README.md
+│   └── .packages        manifesto do que foi extraído (alimenta o --fetch)
 ├── install.sh           instalador/desinstalador (fonte única)
-├── Makefile             atalhos: install, uninstall, test, dist, status
+├── Makefile             atalhos: install, uninstall, test, test-net, dist
 ├── tests/
-│   ├── run-tests.sh     bateria de testes (make test)
+│   ├── run-tests.sh     bateria offline (make test — 24 testes)
+│   ├── run-net-tests.sh testes de rede com apps reais (make test-net)
 │   └── fixtures/        binário glibc de teste + fonte
+├── .gitignore
 └── README.md            este arquivo
 ```
 
 ## Desenvolvimento
 
 ```sh
-make test          # roda a bateria completa (18 testes)
+make test          # 24 testes offline (classificação, ns/manual, check, instalação)
+make test-net      # 15 testes de rede: --fetch + execução de jq/nano/curl reais
 make dist          # gera glibc-run-<versão>.tar.gz para distribuir
 make status        # mostra o que está instalado e onde
 ```
 
 O `--check` é o melhor amigo ao adicionar software: ele diz exatamente
-qual `.deb` do Debian falta extrair em `glibc/`:
+qual `.deb` do Debian falta extrair em `glibc/` — ou use `--fetch` e
+deixe o resolvedor fazer isso:
 
 ```sh
-dpkg-deb -x pacote.deb glibc/
-glibc-run --check ./novo-app
+glibc-run --fetch <pacote>       # fecho automático via índice Debian
+glibc-run --check ./novo-app     # ou manual: dpkg-deb -x + auditoria
 ```
 
 ## Limitações

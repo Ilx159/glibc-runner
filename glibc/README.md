@@ -92,9 +92,15 @@ Detalhes e variáveis de ambiente (`GLIBC_DIR`, `GLIBC_RUN_MODE`):
 
 ## Adicionando bibliotecas
 
-Qualquer `.deb` do Debian (amd64) pode ser extraído aqui — o script já
-procura em `glibc/lib`, `glibc/usr/lib/x86_64-linux-gnu` e
-`glibc/usr/lib/x86_64-linux-gnu/pulseaudio`:
+O caminho fácil (resolve o fecho de dependências sozinho):
+
+```sh
+../glibc-run --fetch libx11-6 libasound2t64   # + transitivas, via índice Debian
+../glibc-run --check ./meu-programa           # confira se nada resolveu musl
+```
+
+Manualmente, qualquer `.deb` do Debian (amd64) pode ser extraído aqui — o
+script varre a árvore inteira por diretórios com `.so` (qualquer layout):
 
 ```sh
 curl -O https://deb.debian.org/debian/pool/main/<caminho>/<pacote>.deb

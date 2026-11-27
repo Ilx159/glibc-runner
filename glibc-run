@@ -39,6 +39,11 @@ Uso:
       ou se alguma resolveu para libs musl do sistema (mistura perigosa
       de duas libcs — é preciso instalar o .deb correspondente em glibc/)
 
+  $SELF --fetch <pacote>...
+      baixa do repositório Debian (trixie) os pacotes pedidos + o fecho
+      completo de dependências e extrai tudo em glibc/ — depois é só
+      rodar o programa. Requer rede, curl, xz e dpkg-deb.
+
   $SELF --help | --version
 
 Variáveis de ambiente:
@@ -48,29 +53,36 @@ Variáveis de ambiente:
                    ns      = namespace com bind-mount do loader (recomendado)
                    manual  = loader invocado diretamente com --library-path
                    auto    = ns quando disponível, senão manual
+  GLIBC_DEBIAN_SUITE  suíte do índice usado por --fetch (padrão: trixie)
   LD_LIBRARY_PATH  caminhos extras, procurados depois dos do glibc
 
 Exemplos:
   $SELF /opt/app/bin/meu-app --flag arquivo
   $SELF --list ./meu-app
   $SELF --check ./meu-app
+  $SELF --fetch jq nano          # instala jq+nano (+dependências) na árvore
 
-Para acrescentar mais bibliotecas .deb do Debian (ex.: X11, áudio, zlib):
+Ou manualmente, extrair qualquer .deb do Debian em glibc/:
   dpkg-deb -x pacote.deb glibc/
-  (além de glibc/lib, o script também busca em glibc/usr/lib/x86_64-linux-gnu)
 EOF
 }
 
 # ---- opções próprias do script ------------------------------------------
 LIST=0
 CHECK=0
+FETCH=0
 case ${1:-} in
 	-h|--help)	usage; exit 0 ;;
 	--version)	printf '%s %s\n' "$SELF" "$VERSAO"; exit 0 ;;
 	--list)		LIST=1; shift ;;
 	--check)	LIST=1; CHECK=1; shift ;;
+	--fetch)	FETCH=1; shift ;;
 	'')		usage >&2; exit 2 ;;
 esac
+if [ "$FETCH" -eq 1 ] && [ "$LIST" -eq 1 ]; then
+	echo "$SELF: --fetch não combina com --list/--check" >&2
+	exit 2
+fi
 
 # ---- onde este script está (funciona também chamado via PATH) ------------
 case $0 in
@@ -137,21 +149,15 @@ done
 }
 
 # ---- monta o caminho de bibliotecas -------------------------------------
-LIB_PATH=
-for d in \
-	"$GLIBC_DIR/lib" \
-	"$GLIBC_DIR/lib64" \
-	"$GLIBC_DIR/usr/lib/x86_64-linux-gnu" \
-	"$GLIBC_DIR/usr/lib/x86_64-linux-gnu/pulseaudio" \
-	"$GLIBC_DIR/usr/lib64" \
-	"$GLIBC_DIR/usr/lib"
-do
-	if [ -d "$d" ]; then
-		LIB_PATH=${LIB_PATH:+$LIB_PATH:}$d
-	fi
-done
+# Descobre automaticamente todos os diretórios da árvore que contêm
+# bibliotecas: assim qualquer .deb extraído (qualquer layout do Debian —
+# usr/lib/x86_64-linux-gnu, usr/lib/pulseaudio, ...) já entra no caminho
+# de procura sem precisar ser listado aqui.
+LIB_PATH=$(find "$GLIBC_DIR" \( -name '*.so' -o -name '*.so.*' \) 2>/dev/null \
+	| sed -e 's,/[^/]*$,,' | sort -u | tr '\n' ':')
+LIB_PATH=${LIB_PATH%:}
 [ -n "$LIB_PATH" ] || {
-	echo "$SELF: nenhum diretório de bibliotecas encontrado em $GLIBC_DIR" >&2
+	echo "$SELF: nenhuma biblioteca encontrada dentro de $GLIBC_DIR" >&2
 	exit 1
 }
 
@@ -168,6 +174,174 @@ for g in "$GLIBC_DIR/lib/gconv" "$GLIBC_DIR/usr/lib/x86_64-linux-gnu/gconv"; do
 		GCONV_PATH_VAL=${GCONV_PATH_VAL:+$GCONV_PATH_VAL:}$g
 	fi
 done
+
+# ---- modo --fetch: baixa pacotes do Debian + fecho de dependências -------
+do_fetch() {
+	for c in curl xz dpkg-deb awk find; do
+		command -v "$c" >/dev/null 2>&1 || {
+			echo "$SELF: --fetch precisa de '$c' instalado" >&2
+			return 1
+		}
+	done
+
+	SUITE=${GLIBC_DEBIAN_SUITE:-trixie}
+	CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/glibc-run
+	DEB_CACHE=$CACHE/debs
+	mkdir -p "$DEB_CACHE"
+
+	# 1) índice do repositório (Packages.xz, cacheado por 7 dias)
+	idx=$CACHE/Packages-$SUITE.xz
+	if [ ! -f "$idx" ] || [ -n "$(find "$idx" -mtime -7 2>/dev/null)" ]; then
+		echo "$SELF: baixando índice Debian $SUITE..." >&2
+		if curl -fsSL -o "$idx.tmp" \
+			"https://deb.debian.org/debian/dists/$SUITE/main/binary-amd64/Packages.xz"
+		then
+			mv -f "$idx.tmp" "$idx"
+		else
+			rm -f "$idx.tmp"
+			if [ -f "$idx" ]; then
+				echo "$SELF: aviso: sem rede p/ atualizar — usando índice antigo" >&2
+			else
+				echo "$SELF: falha ao baixar o índice (sem rede?)" >&2
+				return 1
+			fi
+		fi
+	fi
+
+	# 2) parseia o índice em TSV: pkg | arquivo | depends | provides | versão
+	tsv=$CACHE/index-$SUITE.tsv
+	if [ ! -f "$tsv" ] || [ "$idx" -nt "$tsv" ]; then
+		echo "$SELF: indexando $SUITE..." >&2
+		xz -dc "$idx" | awk '
+function flush() { if (pkg != "") print pkg "\t" fn "\t" dep "\t" prov "\t" ver }
+/^$/            { flush(); pkg=""; fn=""; dep=""; prov=""; ver=""; field=""; next }
+/^[^ \t]/       {
+	if      ($0 ~ /^Package: /)  { field="pkg";  pkg = substr($0, 10) }
+	else if ($0 ~ /^Filename: /) { field="fn";   fn  = substr($0, 11) }
+	else if ($0 ~ /^Version: /)  { field="ver";  ver = substr($0, 10) }
+	else if ($0 ~ /^Depends: /)  { field="dep";  dep = substr($0, 10) }
+	else if ($0 ~ /^Provides: /) { field="prov"; prov= substr($0, 12) }
+	else                         { field="" }
+	next
+}
+/^[ \t]/        { if (field=="dep") dep=dep $0; else if (field=="prov") prov=prov $0 }
+END { flush() }
+' > "$tsv.tmp" || { rm -f "$tsv.tmp"; echo "$SELF: falha ao indexar" >&2; return 1; }
+		mv -f "$tsv.tmp" "$tsv"
+	fi
+
+	# 3) resolve o fecho: raízes + Depends (1ª alternativa), pulando o que
+	#    já está no manifesto glibc/.packages e resolvendo pacotes virtuais
+	#    via Provides. Saída no stdout:  nome|arquivo|versão  ou  !falta|nome
+	manifest=$GLIBC_DIR/.packages
+	[ -f "$manifest" ] || : > "$manifest"
+	plan=$(awk -F'\t' -v roots="$*" '
+function clean(d,   i,n,a,s,b,out) {
+	n = split(d, a, ","); out = ""
+	for (i = 1; i <= n; i++) {
+		s = a[i]
+		gsub(/^[ \t]+|[ \t]+$/, "", s)
+		sub(/\(.*\)/, "", s)         # restrição de versão
+		sub(/\[.*\]/, "", s)         # restrição de arquitetura
+		sub(/<.*>/, "", s)           # marcadores do dpkg
+		sub(/:.*/, "", s)            # :any, :native
+		split(s, b, "|"); s = b[1]   # alternativas -> primeira
+		gsub(/^[ \t]+|[ \t]+$/, "", s)
+		if (s != "") out = out (out == "" ? "" : " ") s
+	}
+	return out
+}
+NR == FNR { installed[$1] = 1; next }
+{
+	fn[$1] = $2; dep[$1] = $3; ver[$1] = $5
+	n = split($4, a, ",")
+	for (i = 1; i <= n; i++) {
+		s = a[i]; gsub(/^[ \t]+|[ \t]+$/, "", s)
+		sub(/\(.*\)/, "", s); sub(/:.*/, "", s)
+		if (s != "" && !(s in provider)) provider[s] = $1
+	}
+}
+END {
+	nr = split(roots, r, /[ \t]+/)
+	for (i = 1; i <= nr; i++)
+		if (r[i] != "" && !(r[i] in seen)) { seen[r[i]] = 1; q[++tail] = r[i] }
+	while (head < tail) {
+		p = q[++head]
+		if (!(p in fn)) {              # pacote virtual?
+			if (p in provider) { p = provider[p]; if (p in expanded) continue }
+			else { print "!falta|" p; continue }
+		}
+		if (!(p in expanded)) {
+			expanded[p] = 1
+			if (!(p in installed)) print p "|" fn[p] "|" ver[p]
+			d = clean(dep[p])
+			nd = split(d, dd, " ")
+			for (i = 1; i <= nd; i++)
+				if (dd[i] != "" && !(dd[i] in seen)) { seen[dd[i]] = 1; q[++tail] = dd[i] }
+		}
+	}
+}' "$manifest" "$tsv") || {
+		echo "$SELF: falha ao resolver dependências" >&2
+		return 1
+	}
+
+	# 4) baixa e extrai (lendo de arquivo, sem pipe: os contadores ficam
+	#    nesta shell e não num subshell)
+	rc=0
+	n_new=0
+	n_falta=0
+	plan_file=$CACHE/.plan.$$
+	trap 'rm -f "$plan_file"' EXIT
+	printf '%s\n' "$plan" > "$plan_file"
+	while IFS='|' read -r name file ver; do
+		[ -n "${name:-}" ] || continue
+		if [ "$name" = '!falta' ]; then
+			echo "$SELF: ✗ pacote não encontrado no índice $SUITE: $file" >&2
+			echo "$SELF:   (confira o nome oficial no packages.debian.org)" >&2
+			n_falta=$((n_falta + 1))
+			rc=1
+			continue
+		fi
+		deb=$DEB_CACHE/$(basename "$file")
+		if [ ! -f "$deb" ]; then
+			echo "$SELF: baixando $name $ver..." >&2
+			if ! curl -fsSL -o "$deb.tmp" "https://deb.debian.org/debian/$file"; then
+				rm -f "$deb.tmp"
+				echo "$SELF: ✗ falha ao baixar $name ($ver)" >&2
+				rc=1
+				continue
+			fi
+			mv -f "$deb.tmp" "$deb"
+		fi
+		if ! dpkg-deb -x "$deb" "$GLIBC_DIR"; then
+			echo "$SELF: ✗ falha ao extrair $name" >&2
+			rc=1
+			continue
+		fi
+		printf '%s\t%s\n' "$name" "$ver" >> "$manifest"
+		echo "$SELF: ✓ instalado $name $ver" >&2
+		n_new=$((n_new + 1))
+	done < "$plan_file"
+	rm -f "$plan_file"
+	trap - EXIT
+
+	if [ "$n_new" -eq 0 ] && [ "$n_falta" -eq 0 ] && [ -z "$plan" ]; then
+		echo "$SELF: tudo já estava presente na árvore" >&2
+	else
+		echo "$SELF: $n_new pacote(s) extraído(s) em $GLIBC_DIR" >&2
+		echo "$SELF: rode 'glibc-run --check <app>' pra confirmar" >&2
+	fi
+	return $rc
+}
+
+if [ "$FETCH" -eq 1 ]; then
+	[ $# -gt 0 ] || {
+		echo "$SELF: --fetch precisa de pelo menos um pacote (ex.: --fetch jq nano)" >&2
+		exit 2
+	}
+	do_fetch "$@"
+	exit $?
+fi
 
 # ATENÇÃO: LD_LIBRARY_PATH/GCONV_PATH só são exportados na seção de
 # execução dos binários glibc. Exportá-los antes quebraria as ferramentas

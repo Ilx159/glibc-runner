@@ -12,10 +12,10 @@ PREFIX ?= $(HOME)/.local
 VERSION := 1.0
 DIST    := glibc-run-$(VERSION).tar.gz
 
-.PHONY: help install uninstall test dist status
+.PHONY: help install uninstall test test-net dist status
 
 help:
-	@echo "alvos: install | uninstall | test | dist | status"
+	@echo "alvos: install | uninstall | test | test-net | dist | status"
 	@echo "PREFIX atual: $(PREFIX)"
 
 install:
@@ -29,6 +29,9 @@ status:
 
 test:
 	./tests/run-tests.sh
+
+test-net:
+	./tests/run-net-tests.sh
 
 dist:
 	rm -f "$(DIST)"
