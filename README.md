@@ -69,6 +69,12 @@ pacotes virtuais via `Provides`), baixa os `.deb` e extrai em `glibc/`.
 O que já está é pulado — rodar de novo é no-op. Cada extração é registrada
 no manifesto `glibc/.packages`.
 
+> **Atenção:** `make install` / `./install.sh install` fazem *troca
+> limpa* — a árvore instalada é substituída pela do repositório, então
+> pacotes extras que você baixou com `--fetch` são perdidos (o
+> instalador avisa quando isso vai acontecer). Depois de reinstalar,
+> rode o `--fetch` de novo: os `.deb` continuam no cache, é só extrair.
+
 ### De onde vêm os nomes dos pacotes
 
 O `--check` não baixa nada sozinho — ele só **sugere**, ao lado de cada
@@ -87,8 +93,12 @@ glibc-run:   glibc-run --fetch libx11-6 libpulse0
 O nome do pacote vem de três camadas, da mais exata pra mais
 aproximada: o índice de arquivos (se existir), uma heurística da
 convenção de nomes do dpkg confirmada contra o índice de pacotes já
-baixado, ou a heurística pura (marcada com `(aproximado)`). Pra nomes
-exatos, rode uma vez:
+baixado, ou a heurística pura (marcada com `(aproximado)`). Quando nem
+a heurística bate com um pacote real do índice, ele **não** sugere um
+`--fetch` que vai falhar com "pacote não encontrado": avisa que o
+sonome é `sem pacote Debian equivalente — lib do próprio app ou do
+sistema`. Idem para libs do musl do sistema (`libc.musl-x86_64.so.1`),
+que não se resolvem com `--fetch`. Pra nomes exatos, rode uma vez:
 
 ```sh
 glibc-run --index    # baixa o Contents do Debian (~13 MB, 1x a cada 7 dias)
@@ -137,6 +147,34 @@ glibc-run ./MeuApp.AppImage --check      # audita o payload
 glibc-run ./MeuApp.AppImage --appimage-extract   # só extrair
 ```
 
+`--list` e `--check` **extraindo o payload**: a casca não tem
+dependências dinâmicas nenhuma (é ELF estático sem `PT_INTERP`), então
+auditar ela seria inútil — e era pior: o loader reclamava do próprio
+arquivo e o `--check` acabava sugerindo um `--fetch` com o *nome do
+`.AppImage`*. Agora o script detecta o squashfs (`hsqs`), extrai para um
+tmp, acha o binário dinâmico de dentro (segue o `exec` do `AppRun` e, se
+não houver, o maior executável de `usr/bin`) e audita **esse**. O tmp é
+removido no fim.
+
+Se a extração falhar (runtime sem `--appimage-extract`, sem espaço,
+arquivo que só tem a assinatura), o `--check` diz `binário estático —
+sem dependências dinâmicas` e sai com rc=0, sem inventar sugestão.
+
+```sh
+glibc-run ./MeuApp.AppImage --check
+# glibc-run: AppImage detectado — extraindo o payload pra auditar...
+# glibc-run: auditando o payload: /tmp/glibc-run-appimage.XXXX/squashfs-root/usr/bin/meu-app
+#     libGL.so.1 => /usr/lib/libGL.so.1 ...
+# glibc-run: ⚠ resolvidas em libs musl do sistema (mistura de duas libcs):
+# glibc-run:   libGL.so.1 → glibc-run --fetch libgl1
+```
+
+Sugestões que não dá pra resolver com `--fetch` também dizem isso em
+vez de mandar você rodar um comando que vai falhar: libs do musl do
+sistema (`libc.musl-x86_64.so.1`) e sonomes que não existem no Debian
+(fora do índice) aparecem como `não se resolve com --fetch` /
+`sem pacote Debian equivalente`.
+
 Se o AppImage vier com um `AppRun` em shell, ele é script: em `auto`
 roda nativo, então use `GLIBC_RUN_MODE=ns` pra que o payload dentro
 dele também caia no namespace.
@@ -151,7 +189,7 @@ glibc-run/
 ├── install.sh           instalador/desinstalador (fonte única)
 ├── Makefile             atalhos: install, uninstall, test, test-net, dist
 ├── tests/
-│   ├── run-tests.sh     bateria offline (make test — 32 testes)
+│   ├── run-tests.sh     bateria offline (make test — 36 + 2 de AppImage)
 │   ├── run-net-tests.sh testes de rede com apps reais (make test-net)
 │   └── fixtures/        binário glibc de teste + fonte
 ├── .gitignore

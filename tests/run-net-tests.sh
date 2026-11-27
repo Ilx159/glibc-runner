@@ -75,6 +75,14 @@ t "--index gera o mapa arquivo→pacote" \
 	sh -c '"$1" --index >/dev/null 2>&1 && test -s "$2"' x "$GLIBC_RUN" "$SO_INDEX"
 t "mapa: libncursesw.so.6 → libncursesw6" \
 	sh -c 'grep -q "^libncursesw.so.6	" "$1"' x "$SO_INDEX"
+# ranking do caminho: sem ele o "primeiro caminho vence" escolhia
+# usr/lib/x86_64-linux-gnu/gl4es/libGL.so.1 (libgl4es0) e
+# usr/lib/llvm-22/lib/libLLVM.so.22.1 (llvm-22-dev) — caminhos de fora do
+# diretório padrão do linker
+t "mapa: libGL.so.1 → libgl1 (não gl4es)" \
+	sh -c 'grep -q "^libGL.so.1	libgl1$" "$1"' x "$SO_INDEX"
+t "mapa: libLLVM.so.22.1 → libllvm22 (não llvm-22-dev)" \
+	sh -c 'grep -q "^libLLVM.so.22.1	libllvm22$" "$1"' x "$SO_INDEX"
 # fluxo iterativo com o binário nano: árvore limpa (cópia do repo, sem
 # ncurses/tinfo) — cada check acusa o que falta e a sugestão, aplicada,
 # deixa o próximo check mais limpo até rc=0
@@ -96,8 +104,8 @@ t "check 2: acusa o mix do libncursesw (musl)" \
 t "check 2: sugere libncursesw6 (exata)" \
 	sh -c 'GLIBC_DIR=$1 "$2" --check "$3" 2>&1 | grep -q -- "--fetch libncursesw6$"' \
 	x "$TREE2" "$GLIBC_RUN" "$WORK/nano/nano"
-t "check 2: libc6 marcado como já na árvore" \
-	sh -c 'GLIBC_DIR=$1 "$2" --check "$3" 2>&1 | grep -q -- "--fetch libc6  (já está na árvore)"' \
+t "check 2: libc.musl do sistema não vira --fetch" \
+	sh -c 'GLIBC_DIR=$1 "$2" --check "$3" 2>&1 | grep -q "não se resolve com --fetch"' \
 	x "$TREE2" "$GLIBC_RUN" "$WORK/nano/nano"
 t "seguindo a sugestão: --fetch libncursesw6" \
 	sh -c 'GLIBC_DIR=$1 "$2" --fetch libncursesw6' x "$TREE2" "$GLIBC_RUN"

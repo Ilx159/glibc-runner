@@ -77,6 +77,35 @@ t "--check hello => 0"             "$GLIBC_RUN" --check "$FIX/hello-glibc"
 t "--list musl"                    "$GLIBC_RUN" --list /bin/busybox
 t "--list em .so"                  "$GLIBC_RUN" --list "$ROOT/glibc/lib/libstdc++.so.6"
 
+# ELF estático sem interpretador (casca de AppImage, binário -static): o
+# --list do loader reclamava do próprio arquivo ("ELF file ABI version
+# invalid") e o parser extraía o NOME DO PROGRAMA como se fosse uma lib
+# faltando — daí o --fetch absurdo sugerindo o .AppImage pra instalar
+t "--check estático => 0"          sh -c '"$1" --check "$2" >/dev/null 2>&1; [ $? -eq 0 ]' x "$GLIBC_RUN" "$FIX/static-launcher"
+t "--check estático avisa estático" sh -c '"$1" --check "$2" 2>&1 | grep -q "binário estático"' x "$GLIBC_RUN" "$FIX/static-launcher"
+t "--check estático não sugere --fetch" \
+	sh -c '! "$1" --check "$2" 2>&1 | grep -q -- "--fetch"' x "$GLIBC_RUN" "$FIX/static-launcher"
+t "--list estático => 0"           sh -c '"$1" --list "$2" >/dev/null 2>&1; [ $? -eq 0 ]' x "$GLIBC_RUN" "$FIX/static-launcher"
+
+# AppImage real (casca estática + payload dinâmico no squashfs): o --check
+# tem que extrair e auditar o PAYLOAD — jamais sugerir um --fetch com o
+# nome do próprio .AppImage
+APPIMAGE=${APPIMAGE:-}
+if [ -z "$APPIMAGE" ]; then
+	for c in "$HOME/Programs/"*.AppImage /home/ilx/Programs/*.AppImage; do
+		[ -x "$c" ] && APPIMAGE=$c && break
+	done
+fi
+if [ -n "$APPIMAGE" ] && [ -x "$APPIMAGE" ]; then
+	t "--check AppImage audita o payload" \
+		sh -c '"$1" --check "$2" 2>&1 | grep -q "auditando o payload"' x "$GLIBC_RUN" "$APPIMAGE"
+	t "--check AppImage não sugere fetch do próprio arquivo" \
+		sh -c '! "$1" --check "$2" 2>&1 | grep -qi -- "--fetch.*appimage"' x "$GLIBC_RUN" "$APPIMAGE"
+else
+	desc="AppImage de teste"
+	skip "AppImage não encontrado (defina APPIMAGE)"
+fi
+
 # caso negativo: árvore mínima (só loader+libc) audita uma CÓPIA da lib
 # lá de fora — sem as vizinhas do repositório no caminho, o --check tem
 # que acusar rc=1 e sugerir o --fetch de cada problema

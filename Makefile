@@ -9,7 +9,7 @@
 #   make status               mostra o que está instalado
 # ---------------------------------------------------------------------------
 PREFIX ?= $(HOME)/.local
-VERSION := 1.2
+VERSION := 1.3
 DIST    := glibc-run-$(VERSION).tar.gz
 
 .PHONY: help install uninstall test test-net dist status

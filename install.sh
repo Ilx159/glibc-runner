@@ -42,6 +42,19 @@ fi
 case $cmd in
 install)
 	mkdir -p "$PREFIX/bin" "$PREFIX/lib/glibc-run"
+	# a troca limpa abaixo perde pacotes extras que o usuário baixou com
+	# 'glibc-run --fetch' na árvore instalada — avisa antes de apagar
+	if [ -f "$TREE/.packages" ] && [ -f "$SRC/glibc/.packages" ]; then
+		_n_old=$(wc -l < "$TREE/.packages" | tr -d ' ')
+		_n_src=$(wc -l < "$SRC/glibc/.packages" | tr -d ' ')
+		if [ "$_n_old" -gt "$_n_src" ]; then
+			_n_extra=$((_n_old - _n_src))
+			echo "aviso: a árvore instalada tem $_n_old pacotes, a do repositório $_n_src." >&2
+			echo "       A instalação faz troca limpa: os $_n_extra pacotes extras" >&2
+			echo "       (baixados com 'glibc-run --fetch') serão perdidos." >&2
+			echo "       Refaça o --fetch depois de instalar (os .deb ficam no cache)." >&2
+		fi
+	fi
 	# troca limpa: remove a árvore anterior pra não deixar resquício de
 	# versões antigas de libs
 	rm -rf "$TREE"
