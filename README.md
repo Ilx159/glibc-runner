@@ -36,6 +36,7 @@ glibc-run --help
 glibc-run ./meu-programa --argumentos     # executa com a glibc da árvore
 glibc-run --list  ./meu-programa          # de onde vêm as bibliotecas
 glibc-run --check ./meu-programa          # audita: falta algo? caiu em lib musl?
+                                          # (e imprime o --fetch sugerido p/ cada problema)
 ```
 
 Exemplos reais validados:
@@ -68,6 +69,31 @@ pacotes virtuais via `Provides`), baixa os `.deb` e extrai em `glibc/`.
 O que já está é pulado — rodar de novo é no-op. Cada extração é registrada
 no manifesto `glibc/.packages`.
 
+### De onde vêm os nomes dos pacotes
+
+O `--check` não baixa nada sozinho — ele só **sugere**, ao lado de cada
+problema, o comando `--fetch` correspondente; você decide se roda:
+
+```
+$ glibc-run --check ./meu-app
+	libX11.so.6 => not found
+	...
+glibc-run: ✗ bibliotecas não encontradas na árvore:
+glibc-run:   libX11.so.6 → glibc-run --fetch libx11-6
+glibc-run: tudo de uma vez:
+glibc-run:   glibc-run --fetch libx11-6 libpulse0
+```
+
+O nome do pacote vem de três camadas, da mais exata pra mais
+aproximada: o índice de arquivos (se existir), uma heurística da
+convenção de nomes do dpkg confirmada contra o índice de pacotes já
+baixado, ou a heurística pura (marcada com `(aproximado)`). Pra nomes
+exatos, rode uma vez:
+
+```sh
+glibc-run --index    # baixa o Contents do Debian (~13 MB, 1x a cada 7 dias)
+```
+
 Sempre dá pra fazer o caminho manual também:
 
 ```sh
@@ -88,9 +114,11 @@ glibc-run --check ./novo-app    # confira que nada caiu em lib musl
 3. **Modo `manual`** — fallback sem namespace: o loader é invocado com
    `--library-path`. Funciona, mas `/proc/self/exe` passa a ser o
    ld-linux e quebra programas que se introspecionam.
-4. **Auditoria** — `--check` lista as dependências e aponta qualquer
-   biblioteca que resolveu para o musl do sistema (mistura de duas
-   libcs = corrupção silenciosa) ou que não foi encontrada.
+4. **Auditoria + sugestão** — `--check` lista as dependências, aponta
+   qualquer biblioteca que resolveu para o musl do sistema (mistura de
+   duas libcs = corrupção silenciosa) ou que não foi encontrada, e
+   imprime ao lado de cada problema o `--fetch` sugerido com o nome do
+   pacote Debian — nada é baixado sem você rodar o comando.
 
 ## Estrutura do projeto
 
@@ -102,7 +130,7 @@ glibc-run/
 ├── install.sh           instalador/desinstalador (fonte única)
 ├── Makefile             atalhos: install, uninstall, test, test-net, dist
 ├── tests/
-│   ├── run-tests.sh     bateria offline (make test — 24 testes)
+│   ├── run-tests.sh     bateria offline (make test — 27 testes)
 │   ├── run-net-tests.sh testes de rede com apps reais (make test-net)
 │   └── fixtures/        binário glibc de teste + fonte
 ├── .gitignore
@@ -112,19 +140,19 @@ glibc-run/
 ## Desenvolvimento
 
 ```sh
-make test          # 24 testes offline (classificação, ns/manual, check, instalação)
-make test-net      # 15 testes de rede: --fetch + execução de jq/nano/curl reais
+make test          # 27 testes offline (classificação, ns/manual, check, sugestões, instalação)
+make test-net      # 26 testes de rede: --fetch, --index e execução de jq/nano/curl reais
 make dist          # gera glibc-run-<versão>.tar.gz para distribuir
 make status        # mostra o que está instalado e onde
 ```
 
 O `--check` é o melhor amigo ao adicionar software: ele diz exatamente
-qual `.deb` do Debian falta extrair em `glibc/` — ou use `--fetch` e
-deixe o resolvedor fazer isso:
+qual `.deb` do Debian falta — e já imprime o `--fetch` sugerido. O
+ciclo completo é só:
 
 ```sh
-glibc-run --fetch <pacote>       # fecho automático via índice Debian
-glibc-run --check ./novo-app     # ou manual: dpkg-deb -x + auditoria
+glibc-run --check ./novo-app     # audita e sugere o pacote certo
+glibc-run --fetch <pacote>       # você decide: instala + dependências
 ```
 
 ## Limitações

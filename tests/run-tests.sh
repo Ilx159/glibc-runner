@@ -57,7 +57,7 @@ t "--list em .so"                  "$GLIBC_RUN" --list "$ROOT/glibc/lib/libstdc+
 
 # caso negativo: árvore mínima (só loader+libc) audita uma CÓPIA da lib
 # lá de fora — sem as vizinhas do repositório no caminho, o --check tem
-# que acusar rc=1 com "not found" (libm/libgcc ausentes)
+# que acusar rc=1 e sugerir o --fetch de cada problema
 mkdir -p "$WORK/min/lib"
 cp -a "$ROOT/glibc/lib/ld-linux-x86-64.so.2" "$WORK/min/lib/" 2>/dev/null
 cp -a "$ROOT/glibc/lib/libc.so.6" "$WORK/min/lib/" 2>/dev/null
@@ -66,9 +66,21 @@ if [ -e "$WORK/min/lib/ld-linux-x86-64.so.2" ] && [ -e "$WORK/min/lib/libstdc++.
 	t "--check negativo => 1 (lib faltando)" \
 		sh -c 'GLIBC_DIR="$1" "$2" --check "$3" >/dev/null 2>&1; [ $? -eq 1 ]' \
 		x "$WORK/min" "$GLIBC_RUN" "$WORK/min/lib/libstdc++.so.6"
+	t "--check negativo sugere --fetch" \
+		sh -c 'GLIBC_DIR="$1" "$2" --check "$3" 2>&1 | grep -q -- "--fetch"' \
+		x "$WORK/min" "$GLIBC_RUN" "$WORK/min/lib/libstdc++.so.6"
+	# índice de arquivos isolado: com o sonome no mapa, a sugestão vem
+	# exata (linha terminando no nome do pacote, sem "(aproximado)")
+	mkdir -p "$WORK/cache/glibc-run"
+	printf 'libm.so.6\tlibc6-EXATO\n' > "$WORK/cache/glibc-run/so-index-trixie.tsv"
+	t "--check usa o índice p/ nome exato" \
+		sh -c 'XDG_CACHE_HOME=$1 GLIBC_DIR=$2 "$3" --check "$4" 2>&1 | grep -q -- "--fetch libc6-EXATO$"' \
+		x "$WORK/cache" "$WORK/min" "$GLIBC_RUN" "$WORK/min/lib/libstdc++.so.6"
 else
 	skip "não conseguiu montar a árvore mínima"
 fi
+t "--index com argumento => 2" \
+	sh -c '"$1" --index foo >/dev/null 2>&1; [ $? -eq 2 ]' x "$GLIBC_RUN"
 t "GLIBC_DIR inválido => 1"        sh -c 'GLIBC_DIR=/nao/existe "$0" /bin/true; [ $? -eq 1 ]' "$GLIBC_RUN"
 
 echo "== 3. instalação (install.sh) =="

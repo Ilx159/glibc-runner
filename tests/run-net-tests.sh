@@ -69,6 +69,45 @@ t "manifesto sem duplicatas" \
 t "hello continua funcionando" \
 	sh -c 'GLIBC_DIR="$1" "$2" "$3" | grep -q Hello' x "$TREE" "$GLIBC_RUN" "$FIX/hello-glibc"
 
+echo "== 5. sugestão de pacotes (--check → --fetch) =="
+SO_INDEX=${XDG_CACHE_HOME:-$HOME/.cache}/glibc-run/so-index-trixie.tsv
+t "--index gera o mapa arquivo→pacote" \
+	sh -c '"$1" --index >/dev/null 2>&1 && test -s "$2"' x "$GLIBC_RUN" "$SO_INDEX"
+t "mapa: libncursesw.so.6 → libncursesw6" \
+	sh -c 'grep -q "^libncursesw.so.6	" "$1"' x "$SO_INDEX"
+# fluxo iterativo com o binário nano: árvore limpa (cópia do repo, sem
+# ncurses/tinfo) — cada check acusa o que falta e a sugestão, aplicada,
+# deixa o próximo check mais limpo até rc=0
+TREE2=$WORK/tree2
+cp -a "$ROOT/glibc" "$TREE2"
+mkdir -p "$WORK/nano"
+cp "$TREE/usr/bin/nano" "$WORK/nano/nano"
+t "check 1: acusa lib ausente (rc=1)" \
+	sh -c 'GLIBC_DIR=$1 "$2" --check "$3" >/dev/null 2>&1; [ $? -eq 1 ]' \
+	x "$TREE2" "$GLIBC_RUN" "$WORK/nano/nano"
+t "check 1: sugere libtinfo6 (exata)" \
+	sh -c 'GLIBC_DIR=$1 "$2" --check "$3" 2>&1 | grep -q -- "--fetch libtinfo6$"' \
+	x "$TREE2" "$GLIBC_RUN" "$WORK/nano/nano"
+t "seguindo a sugestão: --fetch libtinfo6" \
+	sh -c 'GLIBC_DIR=$1 "$2" --fetch libtinfo6' x "$TREE2" "$GLIBC_RUN"
+t "check 2: acusa o mix do libncursesw (musl)" \
+	sh -c 'GLIBC_DIR=$1 "$2" --check "$3" 2>&1 | grep -q -- "mistura de duas libcs"' \
+	x "$TREE2" "$GLIBC_RUN" "$WORK/nano/nano"
+t "check 2: sugere libncursesw6 (exata)" \
+	sh -c 'GLIBC_DIR=$1 "$2" --check "$3" 2>&1 | grep -q -- "--fetch libncursesw6$"' \
+	x "$TREE2" "$GLIBC_RUN" "$WORK/nano/nano"
+t "check 2: libc6 marcado como já na árvore" \
+	sh -c 'GLIBC_DIR=$1 "$2" --check "$3" 2>&1 | grep -q -- "--fetch libc6  (já está na árvore)"' \
+	x "$TREE2" "$GLIBC_RUN" "$WORK/nano/nano"
+t "seguindo a sugestão: --fetch libncursesw6" \
+	sh -c 'GLIBC_DIR=$1 "$2" --fetch libncursesw6' x "$TREE2" "$GLIBC_RUN"
+t "check 3: limpo (rc=0)" \
+	sh -c 'GLIBC_DIR=$1 "$2" --check "$3"' \
+	x "$TREE2" "$GLIBC_RUN" "$WORK/nano/nano"
+t "nano roda com as sugestões aplicadas" \
+	sh -c 'GLIBC_DIR=$1 "$2" "$3" --version' \
+	x "$TREE2" "$GLIBC_RUN" "$WORK/nano/nano"
+
 echo
 echo "passou=$PASS falhou=$FAIL (testes de rede)"
 [ "$FAIL" -eq 0 ]

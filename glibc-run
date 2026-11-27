@@ -20,7 +20,7 @@
 # ---------------------------------------------------------------------------
 set -eu
 
-VERSAO="1.0"
+VERSAO="1.1"
 SELF=${0##*/}
 
 usage() {
@@ -35,14 +35,22 @@ Uso:
       lista as bibliotecas que <programa> precisa e de onde são carregadas
 
   $SELF --check <programa>
-      audita as dependências: avisa se alguma biblioteca não foi encontrada
-      ou se alguma resolveu para libs musl do sistema (mistura perigosa
-      de duas libcs — é preciso instalar o .deb correspondente em glibc/)
+      audita as dependências: acusa bibliotecas não encontradas ou que
+      resolveram para libs musl do sistema (mistura perigosa de duas
+      libcs) e imprime, pra cada problema, a sugestão de $SELF --fetch
+      com o nome do pacote Debian correspondente — nada é baixado sem
+      você rodar o comando sugerido.
 
   $SELF --fetch <pacote>...
       baixa do repositório Debian (trixie) os pacotes pedidos + o fecho
       completo de dependências e extrai tudo em glibc/ — depois é só
       rodar o programa. Requer rede, curl, xz e dpkg-deb.
+
+  $SELF --index
+      baixa o índice de arquivos (Contents) do Debian e gera o mapa
+      arquivo→pacote usado pelo --check pra dar nomes EXATOS de pacotes
+      nas sugestões (sem ele, os nomes são heurísticos e vêm marcados
+      como aproximados). Atualiza no máximo uma vez a cada 7 dias.
 
   $SELF --help | --version
 
@@ -59,7 +67,8 @@ Variáveis de ambiente:
 Exemplos:
   $SELF /opt/app/bin/meu-app --flag arquivo
   $SELF --list ./meu-app
-  $SELF --check ./meu-app
+  $SELF --check ./meu-app       # mostra o que falta + o --fetch sugerido
+  $SELF --index                 # (uma vez) nomes exatos nas sugestões
   $SELF --fetch jq nano          # instala jq+nano (+dependências) na árvore
 
 Ou manualmente, extrair qualquer .deb do Debian em glibc/:
@@ -71,16 +80,22 @@ EOF
 LIST=0
 CHECK=0
 FETCH=0
+INDEX=0
 case ${1:-} in
 	-h|--help)	usage; exit 0 ;;
 	--version)	printf '%s %s\n' "$SELF" "$VERSAO"; exit 0 ;;
 	--list)		LIST=1; shift ;;
 	--check)	LIST=1; CHECK=1; shift ;;
 	--fetch)	FETCH=1; shift ;;
+	--index)	INDEX=1; shift ;;
 	'')		usage >&2; exit 2 ;;
 esac
 if [ "$FETCH" -eq 1 ] && [ "$LIST" -eq 1 ]; then
 	echo "$SELF: --fetch não combina com --list/--check" >&2
+	exit 2
+fi
+if [ "$INDEX" -eq 1 ] && [ $((LIST + FETCH)) -gt 0 ]; then
+	echo "$SELF: --index não combina com --list/--check/--fetch" >&2
 	exit 2
 fi
 
@@ -175,6 +190,157 @@ for g in "$GLIBC_DIR/lib/gconv" "$GLIBC_DIR/usr/lib/x86_64-linux-gnu/gconv"; do
 	fi
 done
 
+# ---- sugestão de pacotes (usada pelo --check) ----------------------------
+# Pra cada biblioteca com problema o --check imprime um comando --fetch.
+# Três camadas, da mais exata pra mais aproximada:
+#   1. índice de arquivos (Contents) — gerado por 'glibc-run --index'
+#   2. heurística da convenção de nomes do dpkg, confirmada no índice de
+#      pacotes já baixado por um --fetch anterior
+#   3. heurística pura (marcada como "aproximado" na saída)
+SUITE=${GLIBC_DEBIAN_SUITE:-trixie}
+CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/glibc-run
+SO_TSV=$CACHE/so-index-$SUITE.tsv	# basename<TAB>pacote
+PKG_TSV=$CACHE/index-$SUITE.tsv		# gerado pelo --fetch
+
+# sonome -> candidatos a nome de pacote Debian (um por linha)
+heuristic_candidates() {
+	_hs=$1
+	case $_hs in
+		*musl*|ld-linux*|libm.so.*|libpthread.so.*|libdl.so.*|librt.so.*|libresolv.so.*)
+			echo libc6; return ;;	# tudo isso mora no libc6 (>= 2.34)
+		libz.so.*)	printf 'zlib1g\n'; return ;;
+		libcrypt.so.*)	echo 'libcrypt1'; return ;;
+	esac
+	_hb=${_hs%%.so*}
+	_hb=$(printf '%s' "$_hb" | tr 'A-Z' 'a-z' | tr '_' '-')
+	_hv=
+	case $_hs in
+		*.so.*) _hv=${_hs#*.so}; _hv=${_hv#.}; _hv=${_hv%%.*} ;;
+	esac
+	if [ -n "$_hv" ]; then
+		# a convenção do dpkg é inconsistente: libx11-6 e libpulse0
+		# (com e sem hífen) — candidata os dois, na ordem mais comum
+		printf '%s-%s\n%s\n' "$_hb" "$_hv" "$_hb$_hv"
+	else
+		printf '%s\n' "$_hb"
+	fi
+}
+
+# o nome existe como pacote real no índice já baixado pelo --fetch?
+in_pkg_index() {
+	[ -s "$PKG_TSV" ] || return 1
+	awk -F'\t' -v p="$1" '$1 == p { f = 1; exit } END { exit !f }' "$PKG_TSV"
+}
+
+# $1 = sonome -> imprime o nome do pacote; rc 0 = exato/confirmado, 1 = aprox.
+suggest_pkg() {
+	_sp_sonome=$1
+	# 1) mapa arquivo→pacote do --index
+	if [ -s "$SO_TSV" ]; then
+		_sp_pkg=$(awk -F'\t' -v s="$_sp_sonome" '$1 == s { print $2; exit }' "$SO_TSV")
+		if [ -n "$_sp_pkg" ]; then
+			printf '%s\n' "$_sp_pkg"
+			return 0
+		fi
+	fi
+	# 2) heurística confirmada contra o índice de pacotes
+	_sp_last=
+	for _sp_c in $(heuristic_candidates "$_sp_sonome"); do
+		if in_pkg_index "$_sp_c"; then
+			printf '%s\n' "$_sp_c"
+			return 0
+		fi
+		_sp_last=$_sp_c
+	done
+	# 3) heurística pura (o --fetch valida contra o índice real e avisa)
+	printf '%s\n' "${_sp_last:-$_sp_sonome}"
+	return 1
+}
+
+# imprime "  sonome -> glibc-run --fetch pacote" e acumula os pacotes
+# sugeridos (sugg_pkgs) pro comando consolidado — chamada direto nesta
+# shell (nunca via pipe/subshell, senão os contadores se perderiam)
+sugg_line() {
+	if _pkg=$(suggest_pkg "$1"); then
+		_st=exact
+	else
+		_st=rough
+	fi
+	_acc=1
+	# pacote já registrado no manifesto? então não é ele o remédio e o
+	# --fetch seria no-op — fica de fora do comando consolidado
+	if grep -q "^$_pkg	" "$GLIBC_DIR/.packages" 2>/dev/null; then
+		_mark='  (já está na árvore)'
+		_acc=0
+	elif [ "$_st" = rough ]; then
+		_mark='  (aproximado)'
+		rough_n=$((rough_n + 1))
+	else
+		_mark=
+	fi
+	if [ "$_acc" -eq 1 ]; then
+		case " $sugg_pkgs " in
+			*" $_pkg "*) ;;
+			*)	sugg_pkgs=${sugg_pkgs:+$sugg_pkgs }$_pkg
+				sugg_n=$((sugg_n + 1)) ;;
+		esac
+	fi
+	echo "$SELF:   $1 → $SELF --fetch $_pkg$_mark" >&2
+}
+
+# --index: gera o mapa arquivo→pacote a partir do Contents do Debian
+do_index() {
+	for c in curl gzip awk; do
+		command -v "$c" >/dev/null 2>&1 || {
+			echo "$SELF: --index precisa de '$c' instalado" >&2
+			return 1
+		}
+	done
+	mkdir -p "$CACHE"
+	gz=$CACHE/Contents-$SUITE.gz
+	# -mtime +7 = mais velho que 7 dias → precisa atualizar
+	if [ ! -f "$gz" ] || [ -n "$(find "$gz" -mtime +7 2>/dev/null)" ]; then
+		echo "$SELF: baixando índice de arquivos (Contents) do Debian $SUITE..." >&2
+		if curl -fsSL -o "$gz.tmp" \
+			"https://deb.debian.org/debian/dists/$SUITE/main/Contents-amd64.gz"
+		then
+			mv -f "$gz.tmp" "$gz"
+		else
+			rm -f "$gz.tmp"
+			if [ -f "$gz" ]; then
+				echo "$SELF: aviso: sem rede — reusando o Contents antigo" >&2
+			else
+				echo "$SELF: falha ao baixar o Contents (sem rede?)" >&2
+				return 1
+			fi
+		fi
+	fi
+	echo "$SELF: extraindo os .so (uns segundos)..." >&2
+	# linha do Contents: <caminho>  <seção/pacote>[,<seção/pacote>...]
+	if ! gzip -dc "$gz" | awk '
+	{
+		path = $1; pkgs = $2
+		if (path !~ /\.so($|\.)/) next
+		# fora de arch errado: amd64 não quer lib32/libx32/i386
+		if (path ~ /(^|\/)(lib32|libx32)\// || path ~ /i386-linux-gnu/) next
+		sub(/,.*/, "", pkgs)		# só o primeiro pacote
+		sub(/^.*\//, "", pkgs)		# tira o prefixo "seção/"
+		if (pkgs == "") next
+		base = path; sub(/^.*\//, "", base)
+		if (base in seen) next		# primeiro caminho vence
+		seen[base] = 1
+		print base "\t" pkgs
+	}' > "$SO_TSV.tmp"
+	then
+		rm -f "$SO_TSV.tmp"
+		echo "$SELF: falha ao indexar o Contents" >&2
+		return 1
+	fi
+	mv -f "$SO_TSV.tmp" "$SO_TSV"
+	echo "$SELF: mapa pronto: $SO_TSV ($(wc -l < "$SO_TSV" | tr -d ' ') entradas)" >&2
+	echo "$SELF: agora o --check dá nomes exatos de pacotes" >&2
+}
+
 # ---- modo --fetch: baixa pacotes do Debian + fecho de dependências -------
 do_fetch() {
 	for c in curl xz dpkg-deb awk find; do
@@ -191,7 +357,8 @@ do_fetch() {
 
 	# 1) índice do repositório (Packages.xz, cacheado por 7 dias)
 	idx=$CACHE/Packages-$SUITE.xz
-	if [ ! -f "$idx" ] || [ -n "$(find "$idx" -mtime -7 2>/dev/null)" ]; then
+	# -mtime +7 = mais velho que 7 dias → precisa atualizar
+	if [ ! -f "$idx" ] || [ -n "$(find "$idx" -mtime +7 2>/dev/null)" ]; then
 		echo "$SELF: baixando índice Debian $SUITE..." >&2
 		if curl -fsSL -o "$idx.tmp" \
 			"https://deb.debian.org/debian/dists/$SUITE/main/binary-amd64/Packages.xz"
@@ -334,6 +501,15 @@ END {
 	return $rc
 }
 
+if [ "$INDEX" -eq 1 ]; then
+	[ $# -eq 0 ] || {
+		echo "$SELF: --index não leva argumentos" >&2
+		exit 2
+	}
+	do_index
+	exit $?
+fi
+
 if [ "$FETCH" -eq 1 ]; then
 	[ $# -gt 0 ] || {
 		echo "$SELF: --fetch precisa de pelo menos um pacote (ex.: --fetch jq nano)" >&2
@@ -418,30 +594,60 @@ if [ "$LIST" -eq 1 ]; then
 		[ -d "$d" ] || continue
 		LIST_PATH=${d%/}:$LIST_PATH
 	done
-	out=$("$LOADER" --library-path "$LIST_PATH" --inhibit-cache --list "$PROG" 2>&1) || {
+	list_rc=0
+	out=$("$LOADER" --library-path "$LIST_PATH" --inhibit-cache --list "$PROG" 2>&1) || list_rc=1
+	if [ "$CHECK" -eq 0 ]; then
+		# --list puro: falha do loader vira rc=1 com a mensagem
+		if [ "$list_rc" -ne 0 ]; then
+			printf '%s\n' "$out" >&2
+			exit 1
+		fi
+		printf '%s\n' "$out"
+		exit 0
+	fi
+	# --check: o loader aborta (sem traçado) quando falta uma lib em todo
+	# lugar — mesmo assim a auditoria roda, extraindo o sonome do erro
+	if [ "$list_rc" -eq 0 ]; then
+		printf '%s\n' "$out"
+	else
 		printf '%s\n' "$out" >&2
-		exit 1
-	}
-	printf '%s\n' "$out"
-	[ "$CHECK" -eq 0 ] || {
-		rc=0
-		if printf '%s\n' "$out" | grep -q 'not found'; then
-			echo >&2
-			echo "$SELF: ✗ bibliotecas NÃO encontradas — baixe o .deb do Debian" >&2
-			echo "$SELF:   correspondente e extraia em glibc/ (dpkg-deb -x ...)" >&2
-			rc=1
-		fi
-		danger=$(printf '%s\n' "$out" | grep -E '=> /(lib|usr/lib)/' || true)
-		if [ -n "$danger" ]; then
-			echo >&2
-			echo "$SELF: ⚠ resolvidas em libs musl do sistema (mistura de duas libcs):" >&2
-			printf '%s\n' "$danger" >&2
-			echo "$SELF:   instale os .deb do Debian dessas libs em glibc/" >&2
-			rc=1
-		fi
-		exit $rc
-	}
-	exit 0
+	fi
+	rc=$list_rc
+	sugg_pkgs=
+	sugg_n=0
+	rough_n=0
+	# quais sonomes estão com problema?
+	missing=$(printf '%s\n' "$out" | sed -n \
+		-e 's/^[[:space:]]*\([^[:space:]]*\)[[:space:]]*=> not found$/\1/p' \
+		-e 's/^.*error while loading shared libraries: \([^:]*\):.*$/\1/p')
+	danger=$(printf '%s\n' "$out" | grep -E '=> /(lib|usr/lib)/' \
+		| grep -vF "=> $GLIBC_DIR/" || true)
+
+	if [ -n "$missing" ]; then
+		echo >&2
+		echo "$SELF: ✗ bibliotecas não encontradas na árvore:" >&2
+		for _s in $missing; do sugg_line "$_s"; done
+		rc=1
+	fi
+	if [ -n "$danger" ]; then
+		danger_names=$(printf '%s\n' "$danger" \
+			| sed 's/^[[:space:]]*\([^[:space:]]*\).*$/\1/')
+		echo >&2
+		echo "$SELF: ⚠ resolvidas em libs musl do sistema (mistura de duas libcs):" >&2
+		for _s in $danger_names; do sugg_line "$_s"; done
+		rc=1
+	fi
+	# comando único só quando há mais de um pacote pra instalar
+	if [ "$sugg_n" -ge 2 ]; then
+		echo >&2
+		echo "$SELF: tudo de uma vez:" >&2
+		echo "$SELF:   $SELF --fetch $sugg_pkgs" >&2
+	fi
+	if [ "$rough_n" -gt 0 ]; then
+		echo "$SELF:   (~ = nome aproximado; '$SELF --index' baixa o índice" >&2
+		echo "$SELF:    de arquivos do Debian p/ nomes exatos)" >&2
+	fi
+	exit $rc
 fi
 
 # ---- execução ------------------------------------------------------------
