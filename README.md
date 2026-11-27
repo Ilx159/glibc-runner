@@ -104,7 +104,9 @@ glibc-run --check ./novo-app    # confira que nada caiu em lib musl
 ## Como funciona
 
 1. **Classificação** — o `PT_INTERP` do ELF decide o caminho: dinâmico
-   glibc → nosso loader; musl/estático/script → execução direta (nativo).
+   glibc → nosso loader; musl → execução direta (nativo, ambiente
+   intacto); **estático e script** → também entram no namespace (em
+   `auto`), porque os *filhos* deles podem precisar do loader glibc.
 2. **Modo `ns`** (padrão) — cria um namespace de usuário+montagem com
    `unshare -Urm` e faz *bind-mount* do loader glibc sobre
    `/lib64/ld-linux-x86-64.so.2` **só dentro do namespace**. O kernel
@@ -120,6 +122,25 @@ glibc-run --check ./novo-app    # confira que nada caiu em lib musl
    imprime ao lado de cada problema o `--fetch` sugerido com o nome do
    pacote Debian — nada é baixado sem você rodar o comando.
 
+### AppImage
+
+AppImage é um caso previsto: a **casca** é um ELF estático (não usa
+libc nenhuma) que monta um squashfs via FUSE e faz `exec` do payload —
+que é um binário glibc dinâmico. Como a casca estática entra no
+namespace, o `exec` do payload herda o bind-mount do loader e roda
+certo, sem FUSE (se não houver `fusermount`, o runtime extrai para
+`/tmp` e segue):
+
+```sh
+glibc-run ./MeuApp.AppImage              # direto, como qualquer binário
+glibc-run ./MeuApp.AppImage --check      # audita o payload
+glibc-run ./MeuApp.AppImage --appimage-extract   # só extrair
+```
+
+Se o AppImage vier com um `AppRun` em shell, ele é script: em `auto`
+roda nativo, então use `GLIBC_RUN_MODE=ns` pra que o payload dentro
+dele também caia no namespace.
+
 ## Estrutura do projeto
 
 ```
@@ -130,7 +151,7 @@ glibc-run/
 ├── install.sh           instalador/desinstalador (fonte única)
 ├── Makefile             atalhos: install, uninstall, test, test-net, dist
 ├── tests/
-│   ├── run-tests.sh     bateria offline (make test — 27 testes)
+│   ├── run-tests.sh     bateria offline (make test — 32 testes)
 │   ├── run-net-tests.sh testes de rede com apps reais (make test-net)
 │   └── fixtures/        binário glibc de teste + fonte
 ├── .gitignore
@@ -140,7 +161,7 @@ glibc-run/
 ## Desenvolvimento
 
 ```sh
-make test          # 27 testes offline (classificação, ns/manual, check, sugestões, instalação)
+make test          # 32 testes offline (classificação, ns/manual, check, sugestões, AppImage, instalação)
 make test-net      # 26 testes de rede: --fetch, --index e execução de jq/nano/curl reais
 make dist          # gera glibc-run-<versão>.tar.gz para distribuir
 make status        # mostra o que está instalado e onde

@@ -20,7 +20,7 @@
 # ---------------------------------------------------------------------------
 set -eu
 
-VERSAO="1.1"
+VERSAO="1.2"
 SELF=${0##*/}
 
 usage() {
@@ -61,11 +61,16 @@ Variáveis de ambiente:
                    ns      = namespace com bind-mount do loader (recomendado)
                    manual  = loader invocado diretamente com --library-path
                    auto    = ns quando disponível, senão manual
+                   No namespace também entram binários ESTÁTICOS (e scripts
+                   com ns explícito): eles não usam o loader, mas os filhos
+                   precisam dele — é assim que AppImage funciona por baixo.
+                   Binários musl rodam sempre nativos, com ambiente intacto.
   GLIBC_DEBIAN_SUITE  suíte do índice usado por --fetch (padrão: trixie)
   LD_LIBRARY_PATH  caminhos extras, procurados depois dos do glibc
 
 Exemplos:
   $SELF /opt/app/bin/meu-app --flag arquivo
+  $SELF ./meu-app.AppImage            # casca estática + payload dinâmico
   $SELF --list ./meu-app
   $SELF --check ./meu-app       # mostra o que falta + o --fetch sugerido
   $SELF --index                 # (uma vez) nomes exatos nas sugestões
@@ -651,21 +656,34 @@ if [ "$LIST" -eq 1 ]; then
 fi
 
 # ---- execução ------------------------------------------------------------
-if [ "$USE_LOADER" -eq 0 ]; then
-	# estático, script ou musl: roda direto, sem loader, com o ambiente
-	# do usuário intacto (sem o LD_LIBRARY_PATH da árvore glibc)
-	exec "$PROG" "$@"
-fi
-
-# a partir daqui o programa glibc (ou o loader) recebe o ambiente ajustado
-LD_LIBRARY_PATH=$LIB_PATH
-export LD_LIBRARY_PATH
-if [ -n "$GCONV_PATH_VAL" ]; then
-	GCONV_PATH=$GCONV_PATH_VAL
-	export GCONV_PATH
-fi
-
 MODE=${GLIBC_RUN_MODE:-auto}
+case $MODE in
+	auto|ns|manual) ;;
+	*)	echo "$SELF: GLIBC_RUN_MODE inválido: $MODE (use auto | ns | manual)" >&2
+		exit 2 ;;
+esac
+AUTO=0
+if [ "$MODE" = auto ]; then AUTO=1; fi
+
+if [ "$USE_LOADER" -eq 0 ]; then
+	# binário musl: sempre nativo e com o ambiente do usuário intacto —
+	# exportar o LD_LIBRARY_PATH da árvore quebraria o próprio alvo
+	if [ -n "$INTERP" ]; then
+		exec "$PROG" "$@"
+	fi
+	# script em auto: idem (seus filhos são do mundo musl); quem precisa
+	# lançar um glibc a partir de um script usa GLIBC_RUN_MODE=ns
+	if [ "$AUTO" -eq 1 ] && [ "$IS_ELF" -eq 0 ]; then
+		exec "$PROG" "$@"
+	fi
+	# estático em auto/ns e script em ns explícito: o próprio alvo não
+	# precisa do loader, mas os FILHOS precisam — segue pro namespace
+	# (é o caso AppImage: casca estática que lança um payload dinâmico)
+	if [ "$MODE" = manual ]; then
+		exec "$PROG" "$@"
+	fi
+fi
+
 if [ "$MODE" = auto ]; then
 	MODE=manual
 	if [ -e /lib64/ld-linux-x86-64.so.2 ] \
@@ -675,33 +693,50 @@ if [ "$MODE" = auto ]; then
 	fi
 fi
 
-if [ "$MODE" = ns ]; then
+# O passwd falso é gerado ANTES de exportar o LD_LIBRARY_PATH da árvore:
+# mkdir/mv/rm são coreutils (musl) e precisam do libcrypto do sistema —
+# com o LD_LIBRARY_PATH da árvore eles achavam o libcrypto glibc e morriam
+# com "Error relocating" (abortando o script por causa do set -eu).
+PASSWD_FILE=
+if [ "$MODE" = ns ] && [ -n "${HOME:-}" ]; then
 	# Dentro do namespace somos uid 0 (necessário para montar); o passwd
 	# falso mantém o home real do usuário para os programas que consultam
 	# getpwuid (logs, prefs, locks — ex.: launchers do jpackage).
-	PASSWD_FILE=
-	if [ -n "${HOME:-}" ]; then
-		mkdir -p "$GLIBC_DIR/etc"
-		if awk -F: -v h="$HOME" 'BEGIN{OFS=":"} $1=="root"{$6=h} {print}' \
-			/etc/passwd > "$GLIBC_DIR/etc/passwd.tmp.$$" 2>/dev/null; then
-			mv -f "$GLIBC_DIR/etc/passwd.tmp.$$" "$GLIBC_DIR/etc/passwd"
-			PASSWD_FILE=$GLIBC_DIR/etc/passwd
-		else
-			rm -f "$GLIBC_DIR/etc/passwd.tmp.$$"
-		fi
+	mkdir -p "$GLIBC_DIR/etc"
+	if awk -F: -v h="$HOME" 'BEGIN{OFS=":"} $1=="root"{$6=h} {print}' \
+		/etc/passwd > "$GLIBC_DIR/etc/passwd.tmp.$$" 2>/dev/null; then
+		mv -f "$GLIBC_DIR/etc/passwd.tmp.$$" "$GLIBC_DIR/etc/passwd"
+		PASSWD_FILE=$GLIBC_DIR/etc/passwd
+	else
+		rm -f "$GLIBC_DIR/etc/passwd.tmp.$$"
 	fi
+fi
 
+# a partir daqui o alvo (ou os filhos dele) recebe o ambiente da árvore
+LD_LIBRARY_PATH=$LIB_PATH
+export LD_LIBRARY_PATH
+if [ -n "$GCONV_PATH_VAL" ]; then
+	GCONV_PATH=$GCONV_PATH_VAL
+	export GCONV_PATH
+fi
+
+if [ "$MODE" = ns ]; then
 	exec unshare -Urm --propagation private sh -c '
-		loader=$1; target=$2; passwd=$3; shift 3
+		loader=$1; target=$2; passwd=$3; use_loader=$4; shift 4
 		if mount --bind "$loader" "$target" 2>/dev/null; then
 			if [ -n "$passwd" ]; then
 				mount --bind "$passwd" /etc/passwd 2>/dev/null || true
 			fi
 			exec "$@"
 		fi
-		# bind indisponível: loader manual mesmo dentro do namespace
-		exec "$loader" --library-path "$LD_LIBRARY_PATH" --inhibit-cache "$@"
-	' glibc-run "$LOADER" /lib64/ld-linux-x86-64.so.2 "$PASSWD_FILE" "$PROG" "$@"
+		# bind indisponível: alvo dinâmico cai no loader direto; estático
+		# e script seguem direto (só perdem o bound — os filhos continuam
+		# sem o loader, como no modo manual)
+		if [ "$use_loader" = 1 ]; then
+			exec "$loader" --library-path "$LD_LIBRARY_PATH" --inhibit-cache "$@"
+		fi
+		exec "$@"
+	' glibc-run "$LOADER" /lib64/ld-linux-x86-64.so.2 "$PASSWD_FILE" "$USE_LOADER" "$PROG" "$@"
 fi
 
 # modo manual: loader invocado diretamente (atenção: /proc/self/exe do

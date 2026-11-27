@@ -49,6 +49,28 @@ t "binário musl roda nativo"       sh -c '"$0" /bin/busybox echo ok | grep -q o
 t "script shell"                   sh -c '"$0" "$1" arg | grep -q script-ok' "$GLIBC_RUN" "$WORK/teste.sh"
 t "programa inexistente => 127"    sh -c '"$0" /nao/existe; [ $? -eq 127 ]' "$GLIBC_RUN"
 
+# casca estática (o padrão AppImage): o alvo não usa loader, mas o filho
+# glibc precisa dele — o namespace faz o filho herdar
+t "launchers estáticos: filho glibc herda o loader" \
+	sh -c '"$0" "$1" "$2" | grep -q Hello' "$GLIBC_RUN" "$FIX/static-launcher" "$FIX/hello-glibc"
+t "script com GLIBC_RUN_MODE=ns: filho herda o loader" \
+	sh -c 'GLIBC_RUN_MODE=ns "$0" "$1" | grep -q Hello' "$GLIBC_RUN" "$FIX/launcher.sh"
+t "script em auto: roda nativo (sem env da árvore)" \
+	sh -c '! "$0" "$1" 2>&1 | grep -q Hello' "$GLIBC_RUN" "$FIX/launcher.sh"
+t "GLIBC_RUN_MODE inválido => 2" \
+	sh -c 'GLIBC_RUN_MODE=bode "$0" /bin/true >/dev/null 2>&1; [ $? -eq 2 ]' "$GLIBC_RUN"
+
+# regressão: a árvore com libcrypto (fetch de curl/openssl) — o modo ns
+# gerava o etc/passwd DEPOIS de exportar o LD_LIBRARY_PATH da árvore e o
+# mkdir (coreutils, musl) achava o libcrypto glibc e morria com
+# "Error relocating", abortando o script (set -eu)
+TREE_C=$WORK/tree-crypto
+cp -a "$ROOT/glibc" "$TREE_C"
+cp "$FIX/hello-glibc" "$TREE_C/lib/libcrypto.so.3"
+t "ns com libcrypto na árvore (passwd antes do export)" \
+	sh -c 'GLIBC_DIR=$1 GLIBC_RUN_MODE=ns "$0" "$2" | grep -q Hello' \
+	"$GLIBC_RUN" "$TREE_C" "$FIX/hello-glibc"
+
 echo "== 2. --list / --check =="
 t "--list hello"                   "$GLIBC_RUN" --list "$FIX/hello-glibc"
 t "--check hello => 0"             "$GLIBC_RUN" --check "$FIX/hello-glibc"
