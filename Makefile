@@ -37,6 +37,6 @@ dist:
 	rm -f "$(DIST)"
 	tar czf "$(DIST)" \
 		--transform 's,^,glibc-run-$(VERSION)/,' \
-		glibc-run install.sh Makefile README.md \
+		glibc-run install.sh Makefile README.md LICENSE \
 		glibc tests
 	@echo "gerado: $(DIST) ($$(du -h "$(DIST)" | cut -f1))"

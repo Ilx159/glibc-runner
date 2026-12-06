@@ -199,8 +199,8 @@ glibc-run/
 ## Desenvolvimento
 
 ```sh
-make test          # 32 testes offline (classificação, ns/manual, check, sugestões, AppImage, instalação)
-make test-net      # 26 testes de rede: --fetch, --index e execução de jq/nano/curl reais
+make test          # 38 testes offline (classificação, ns/manual, check, sugestões, AppImage, instalação)
+make test-net      # 28 testes de rede: --fetch, --index e execução de jq/nano/curl reais
 make dist          # gera glibc-run-<versão>.tar.gz para distribuir
 make status        # mostra o que está instalado e onde
 ```
@@ -223,3 +223,14 @@ glibc-run --fetch <pacote>       # você decide: instala + dependências
 - Caso de estudo completo (AudioRelay 0.27.5, bug do RtAudio com
   devices PipeWire sem `device.description`, workaround ALSA):
   [`glibc/README.md`](glibc/README.md).
+
+## Licença
+
+[GPL-3.0](LICENSE) — vale para o `glibc-run`, o `install.sh`, o `Makefile`
+e os testes.
+
+As bibliotecas em `glibc/` não fazem parte dessa licença: são binários
+extraídos **sem modificação** de pacotes oficiais do Debian 13 e seguem
+as licenças originais de cada pacote (a maioria é GPL com exceção de
+biblioteca — LGPL/GPL com exceção, MIT, BSD etc.). O `glibc/README.md`
+lista o que foi extraído.
